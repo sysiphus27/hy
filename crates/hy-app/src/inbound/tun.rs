@@ -20,7 +20,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, Notify};
 
@@ -34,6 +34,15 @@ const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
+
+/// Payload cap per userspace TCP segment (stay under typical MTU with headers).
+const TCP_SEG_MSS: usize = 1200;
+/// Initial retransmission timeout (P18: start ≥200ms).
+const TCP_RTO_MIN: Duration = Duration::from_millis(200);
+const TCP_RTO_MAX: Duration = Duration::from_secs(4);
+/// Bound on unread hy→TUN application bytes while the peer window is closed.
+const TCP_APP_BUF: usize = 64 * 1024;
+const TCP_DEFAULT_WINDOW: u16 = 65535;
 
 /// Default SNI peek deadline after local SYN-ACK (hy-client-route.md §8).
 #[cfg(feature = "client-route")]
@@ -114,7 +123,7 @@ pub fn parse_udp(pkt: &[u8], ip: &Ipv4Info) -> Option<UdpInfo> {
     })
 }
 
-/// TCP header (ports + flags + seq/ack + data offset).
+/// TCP header (ports + flags + seq/ack + window + data offset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpInfo {
     pub src_port: u16,
@@ -122,6 +131,7 @@ pub struct TcpInfo {
     pub seq: u32,
     pub ack: u32,
     pub flags: u8,
+    pub window: u16,
     pub header_len: usize,
     pub payload_off: usize,
     pub payload_len: usize,
@@ -141,12 +151,14 @@ pub fn parse_tcp(pkt: &[u8], ip: &Ipv4Info) -> Option<TcpInfo> {
         return None;
     }
     let flags = pkt[off + 13];
+    let window = u16::from_be_bytes([pkt[off + 14], pkt[off + 15]]);
     Some(TcpInfo {
         src_port,
         dst_port,
         seq,
         ack,
         flags,
+        window,
         header_len: data_off,
         payload_off: off + data_off,
         payload_len: ip.total_len - off - data_off,
@@ -1034,12 +1046,157 @@ async fn udp_session(
     result
 }
 
+/// TCP header window (literal u16; no window-scale option is negotiated).
+fn tcp_frame_window(frame: &[u8]) -> u16 {
+    if frame.len() >= 16 {
+        u16::from_be_bytes([frame[14], frame[15]])
+    } else {
+        TCP_DEFAULT_WINDOW
+    }
+}
+
+fn tcp_frame_ack(frame: &[u8]) -> u32 {
+    if frame.len() >= 12 {
+        u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]])
+    } else {
+        0
+    }
+}
+
+/// `a` at or before `b` in TCP sequence space (half the number space).
+fn seq_leq(a: u32, b: u32) -> bool {
+    b.wrapping_sub(a) < 0x8000_0000
+}
+
+/// One unacknowledged downlink data segment.
+struct UnackedSeg {
+    seq: u32,
+    payload: Vec<u8>,
+    /// First time this seq was put on the wire (P18 tracking).
+    #[allow(dead_code)]
+    first_sent: Instant,
+    last_sent: Instant,
+}
+
+/// Userspace TCP send side: peer window, `snd_una`, unacked segments, RTO.
+struct TcpSendBuf {
+    snd_una: u32,
+    snd_nxt: u32,
+    peer_wnd: u32,
+    pending: Vec<u8>,
+    unacked: VecDeque<UnackedSeg>,
+    rto: Duration,
+}
+
+impl TcpSendBuf {
+    fn new(snd_nxt: u32, peer_wnd: u16) -> Self {
+        Self {
+            snd_una: snd_nxt,
+            snd_nxt,
+            peer_wnd: peer_wnd as u32,
+            pending: Vec::new(),
+            unacked: VecDeque::new(),
+            rto: TCP_RTO_MIN,
+        }
+    }
+
+    fn inflight(&self) -> u32 {
+        self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    fn remaining_window(&self) -> usize {
+        (self.peer_wnd).saturating_sub(self.inflight()) as usize
+    }
+
+    fn wants_app_data(&self) -> bool {
+        self.pending.len() < TCP_APP_BUF
+    }
+
+    fn quiet(&self) -> bool {
+        self.pending.is_empty() && self.unacked.is_empty()
+    }
+
+    fn queue(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+    }
+
+    /// Apply a peer ACK (possibly a pure ACK with no payload) and advertised window.
+    fn on_ack(&mut self, ack: u32, window: u16) {
+        self.peer_wnd = window as u32;
+        let advanced = ack.wrapping_sub(self.snd_una);
+        let inflight = self.inflight();
+        if advanced == 0 || advanced > inflight {
+            return;
+        }
+        self.snd_una = ack;
+        while let Some(seg) = self.unacked.front() {
+            let end = seg.seq.wrapping_add(seg.payload.len() as u32);
+            if seq_leq(end, self.snd_una) {
+                self.unacked.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.rto = TCP_RTO_MIN;
+    }
+
+    /// New data segments that fit in the remaining peer window.
+    fn take_new(&mut self, now: Instant) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        loop {
+            let room = self.remaining_window();
+            if room == 0 || self.pending.is_empty() {
+                break;
+            }
+            let n = TCP_SEG_MSS.min(room).min(self.pending.len());
+            let payload: Vec<u8> = self.pending.drain(..n).collect();
+            let seq = self.snd_nxt;
+            self.snd_nxt = self.snd_nxt.wrapping_add(n as u32);
+            self.unacked.push_back(UnackedSeg {
+                seq,
+                payload: payload.clone(),
+                first_sent: now,
+                last_sent: now,
+            });
+            out.push((seq, payload));
+        }
+        out
+    }
+
+    /// Unacked segments whose last send aged past RTO. Same seq/payload.
+    fn take_rexmit(&mut self, now: Instant) -> Vec<(u32, Vec<u8>)> {
+        let rto = self.rto;
+        let mut out = Vec::new();
+        for seg in &mut self.unacked {
+            if now.saturating_duration_since(seg.last_sent) >= rto {
+                seg.last_sent = now;
+                out.push((seg.seq, seg.payload.clone()));
+            }
+        }
+        if !out.is_empty() {
+            self.rto = self.rto.saturating_mul(2).min(TCP_RTO_MAX);
+        }
+        out
+    }
+
+    fn next_rto(&self, now: Instant) -> Option<Duration> {
+        self.unacked
+            .iter()
+            .map(|seg| {
+                let deadline = seg.last_sent + self.rto;
+                deadline.saturating_duration_since(now)
+            })
+            .min()
+    }
+}
+
 /// Wait up to `timeout` for the first TCP payload after the handshake ACK.
 /// Empty vector means timeout (treat as pure IP). `Err(())` = RST or channel closed.
 #[cfg(feature = "client-route")]
 async fn collect_first_tcp_payload(
     rx: &mut mpsc::Receiver<Vec<u8>>,
     timeout: Duration,
+    peer_wnd: &mut u16,
 ) -> Result<Vec<u8>, ()> {
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -1055,6 +1212,7 @@ async fn collect_first_tcp_payload(
                 if flags & TCP_RST != 0 {
                     return Err(());
                 }
+                *peer_wnd = tcp_frame_window(&frame);
                 let data_off = ((frame[12] >> 4) as usize) * 4;
                 if frame.len() > data_off {
                     let payload = &frame[data_off..];
@@ -1120,6 +1278,7 @@ async fn tcp_session(
                 let flags = frame[13];
                 if flags & TCP_RST != 0 { return Ok(()); }
                 if flags & TCP_ACK == 0 { continue; }
+                let peer_wnd = tcp_frame_window(&frame);
                 // Established (optionally with payload).
                 let data_off = ((frame[12] >> 4) as usize) * 4;
                 let early = if frame.len() > data_off {
@@ -1135,7 +1294,7 @@ async fn tcp_session(
                 }
                 return tcp_established(
                     client, dns, rx, pkt_tx, client_addr, remote_addr,
-                    snd_nxt, rcv_nxt, early, idle, sni_peek,
+                    snd_nxt, rcv_nxt, early, idle, sni_peek, peer_wnd,
                 ).await;
             }
         }
@@ -1149,11 +1308,13 @@ async fn tcp_established(
     pkt_tx: PacketTx,
     client_addr: SocketAddr,
     remote_addr: SocketAddr,
-    mut snd_nxt: u32,
+    snd_nxt: u32,
     mut rcv_nxt: u32,
     early: Vec<u8>,
     idle: Duration,
     sni_peek: Option<Duration>,
+    #[allow(unused_mut)]
+    mut peer_wnd: u16,
 ) -> Result<(), Error> {
     #[allow(unused_mut)]
     let mut dest = Dest::from_socket_addr(remote_addr, Proto::Tcp);
@@ -1165,7 +1326,7 @@ async fn tcp_established(
     if let Some(timeout) = sni_peek {
         if dest.port == 443 && dest.host.is_none() {
             if peeked.is_empty() {
-                match collect_first_tcp_payload(&mut rx, timeout).await {
+                match collect_first_tcp_payload(&mut rx, timeout, &mut peer_wnd).await {
                     Ok(p) => peeked = p,
                     Err(()) => return Ok(()),
                 }
@@ -1219,17 +1380,60 @@ async fn tcp_established(
         }
     };
 
+    let mut send = TcpSendBuf::new(snd_nxt, peer_wnd);
+
     if !peeked.is_empty() {
         let _ = hy.write(&peeked).await;
         rcv_nxt = rcv_nxt.wrapping_add(peeked.len() as u32);
-        let ack = build_tcp_segment(remote_addr, client_addr, snd_nxt, rcv_nxt, TCP_ACK, &[]);
+        let ack = build_tcp_segment(
+            remote_addr,
+            client_addr,
+            send.snd_nxt,
+            rcv_nxt,
+            TCP_ACK,
+            &[],
+        );
         let _ = pkt_tx.send(ack).await;
     }
 
-    let mut fin_seen = false;
+    let mut hy_eof = false;
+    let mut rbuf = vec![0u8; 16384];
+    let idle_deadline = tokio::time::sleep(idle);
+    tokio::pin!(idle_deadline);
+
     loop {
-        let mut rbuf = vec![0u8; 16384];
+        for (seq, payload) in send.take_new(Instant::now()) {
+            let seg = build_tcp_segment(
+                remote_addr,
+                client_addr,
+                seq,
+                rcv_nxt,
+                TCP_ACK | TCP_PSH,
+                &payload,
+            );
+            let _ = pkt_tx.send(seg).await;
+        }
+
+        if hy_eof && send.quiet() {
+            let fin = build_tcp_segment(
+                remote_addr,
+                client_addr,
+                send.snd_nxt,
+                rcv_nxt,
+                TCP_FIN | TCP_ACK,
+                &[],
+            );
+            let _ = pkt_tx.send(fin).await;
+            send.snd_nxt = send.snd_nxt.wrapping_add(1);
+            let _ = hy.close().await;
+            return Ok(());
+        }
+
+        let rto_wait = send.next_rto(Instant::now());
+        let can_read = !hy_eof && send.wants_app_data();
+
         tokio::select! {
+            biased;
             frame = rx.recv() => {
                 let Some(frame) = frame else {
                     let _ = hy.close().await;
@@ -1241,13 +1445,17 @@ async fn tcp_established(
                     let _ = hy.close().await;
                     return Ok(());
                 }
+                idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                send.on_ack(tcp_frame_ack(&frame), tcp_frame_window(&frame));
                 let seq = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
                 let data_off = ((frame[12] >> 4) as usize) * 4;
                 let payload = if frame.len() > data_off { &frame[data_off..] } else { &[][..] };
                 if !payload.is_empty() && seq == rcv_nxt {
                     let _ = hy.write(payload).await;
                     rcv_nxt = rcv_nxt.wrapping_add(payload.len() as u32);
-                    let ack = build_tcp_segment(remote_addr, client_addr, snd_nxt, rcv_nxt, TCP_ACK, &[]);
+                    let ack = build_tcp_segment(
+                        remote_addr, client_addr, send.snd_nxt, rcv_nxt, TCP_ACK, &[],
+                    );
                     let _ = pkt_tx.send(ack).await;
                 }
                 if flags & TCP_FIN != 0 {
@@ -1259,57 +1467,58 @@ async fn tcp_established(
                     let finack = build_tcp_segment(
                         remote_addr,
                         client_addr,
-                        snd_nxt,
+                        send.snd_nxt,
                         rcv_nxt,
                         TCP_ACK | TCP_FIN,
                         &[],
                     );
                     let _ = pkt_tx.send(finack).await;
-                    snd_nxt = snd_nxt.wrapping_add(1);
-                    fin_seen = true;
+                    send.snd_nxt = send.snd_nxt.wrapping_add(1);
                     let _ = hy.close().await;
                     return Ok(());
                 }
             }
-            r = tokio::time::timeout(idle, hy.read(&mut rbuf)) => {
+            _ = tokio::time::sleep(rto_wait.unwrap_or(Duration::from_secs(86400))), if rto_wait.is_some() => {
+                for (seq, payload) in send.take_rexmit(Instant::now()) {
+                    let seg = build_tcp_segment(
+                        remote_addr,
+                        client_addr,
+                        seq,
+                        rcv_nxt,
+                        TCP_ACK | TCP_PSH,
+                        &payload,
+                    );
+                    let _ = pkt_tx.send(seg).await;
+                }
+            }
+            r = hy.read(&mut rbuf), if can_read => {
                 match r {
-                    Ok(Ok(0)) | Err(_) if fin_seen => {
-                        return Ok(());
+                    Ok(0) => {
+                        hy_eof = true;
                     }
-                    Ok(Ok(0)) => {
-                        let fin = build_tcp_segment(remote_addr, client_addr, snd_nxt, rcv_nxt, TCP_FIN | TCP_ACK, &[]);
-                        let _ = pkt_tx.send(fin).await;
-                        snd_nxt = snd_nxt.wrapping_add(1);
-                        let _ = hy.close().await;
-                        return Ok(());
+                    Ok(n) => {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                        send.queue(&rbuf[..n]);
                     }
-                    Ok(Ok(n)) => {
-                        let chunk = &rbuf[..n];
-                        // Segmentize to ~1200 to stay under typical MTU with headers.
-                        for piece in chunk.chunks(1200) {
-                            let seg = build_tcp_segment(
-                                remote_addr, client_addr, snd_nxt, rcv_nxt,
-                                TCP_ACK | TCP_PSH, piece,
-                            );
-                            let _ = pkt_tx.send(seg).await;
-                            snd_nxt = snd_nxt.wrapping_add(piece.len() as u32);
-                        }
-                    }
-                    Ok(Err(_)) => {
-                        let rst = build_tcp_segment(remote_addr, client_addr, snd_nxt, rcv_nxt, TCP_RST | TCP_ACK, &[]);
+                    Err(_) => {
+                        let rst = build_tcp_segment(
+                            remote_addr, client_addr, send.snd_nxt, rcv_nxt, TCP_RST | TCP_ACK, &[],
+                        );
                         let _ = pkt_tx.send(rst).await;
                         return Ok(());
                     }
-                    Err(_) => {
-                        // Idle timeout with no uplink pending.
-                        if rx.is_empty() {
-                            let rst = build_tcp_segment(remote_addr, client_addr, snd_nxt, rcv_nxt, TCP_RST | TCP_ACK, &[]);
-                            let _ = pkt_tx.send(rst).await;
-                            let _ = hy.close().await;
-                            return Ok(());
-                        }
-                    }
                 }
+            }
+            _ = &mut idle_deadline => {
+                if rx.is_empty() {
+                    let rst = build_tcp_segment(
+                        remote_addr, client_addr, send.snd_nxt, rcv_nxt, TCP_RST | TCP_ACK, &[],
+                    );
+                    let _ = pkt_tx.send(rst).await;
+                    let _ = hy.close().await;
+                    return Ok(());
+                }
+                idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle);
             }
         }
     }
@@ -1984,10 +2193,16 @@ mod tests {
     const TEST_SYN_SEQ: u32 = 1000;
 
     fn tcp_hdr(seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        tcp_hdr_win(seq, 0, flags, payload, TCP_DEFAULT_WINDOW)
+    }
+
+    fn tcp_hdr_win(seq: u32, ack: u32, flags: u8, payload: &[u8], window: u16) -> Vec<u8> {
         let mut f = vec![0u8; 20 + payload.len()];
         f[4..8].copy_from_slice(&seq.to_be_bytes());
+        f[8..12].copy_from_slice(&ack.to_be_bytes());
         f[12] = 0x50;
         f[13] = flags;
+        f[14..16].copy_from_slice(&window.to_be_bytes());
         f[20..].copy_from_slice(payload);
         f
     }
@@ -2201,5 +2416,240 @@ mod tests {
         .await
         .expect("early payload still written when sniff is off");
         assert_eq!(wrote, hello);
+    }
+
+    #[test]
+    fn tcp_send_honors_peer_window_ack_and_rto() {
+        let t0 = Instant::now();
+        let wnd = (3 * TCP_SEG_MSS) as u16;
+        let mut s = TcpSendBuf::new(1_000, wnd);
+        let body: Vec<u8> = (0u8..7)
+            .flat_map(|i| std::iter::repeat(i).take(TCP_SEG_MSS))
+            .collect();
+        s.queue(&body);
+
+        let first = s.take_new(t0);
+        assert_eq!(
+            first.len(),
+            3,
+            "sender must not emit more segments than the peer window"
+        );
+        let inflight: usize = first.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(inflight, 3 * TCP_SEG_MSS);
+        assert!(
+            s.take_new(t0).is_empty(),
+            "window full: no further new segments"
+        );
+        assert_eq!(s.snd_una, 1_000);
+        assert_eq!(s.inflight(), (3 * TCP_SEG_MSS) as u32);
+
+        let seq0 = first[0].0;
+        let seq1 = first[1].0;
+        assert_eq!(seq1, seq0.wrapping_add(TCP_SEG_MSS as u32));
+
+        // ACK first segment → window opens, sender may continue.
+        s.on_ack(seq0.wrapping_add(TCP_SEG_MSS as u32), wnd);
+        assert_eq!(s.snd_una, seq0.wrapping_add(TCP_SEG_MSS as u32));
+        let more = s.take_new(t0);
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0].0, seq0.wrapping_add((3 * TCP_SEG_MSS) as u32));
+
+        // Segment at seq1 is dropped: no ACK. Before RTO, nothing; after, same seq/payload.
+        assert!(s.take_rexmit(t0 + Duration::from_millis(199)).is_empty());
+        let rexmit = s.take_rexmit(t0 + TCP_RTO_MIN);
+        assert!(
+            !rexmit.is_empty(),
+            "RTO must resend unacked segments"
+        );
+        let dropped = rexmit
+            .iter()
+            .find(|(seq, _)| *seq == seq1)
+            .expect("RTO resends the dropped segment's seq");
+        assert_eq!(dropped.1, first[1].1);
+    }
+
+    #[test]
+    fn tcp_pure_ack_advances_snd_una() {
+        let t0 = Instant::now();
+        let mut s = TcpSendBuf::new(50, TCP_DEFAULT_WINDOW);
+        s.queue(&[7u8; 100]);
+        let segs = s.take_new(t0);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(s.snd_una, 50);
+        assert_eq!(s.inflight(), 100);
+        // Pure ACK: ack number + window, no payload.
+        s.on_ack(150, 4000);
+        assert_eq!(s.snd_una, 150);
+        assert!(s.unacked.is_empty());
+        assert_eq!(s.peer_wnd, 4000);
+        assert_eq!(s.inflight(), 0);
+        assert!(s.take_rexmit(t0 + TCP_RTO_MAX).is_empty());
+    }
+
+    struct PumpTcp {
+        remaining: std::sync::Mutex<Vec<u8>>,
+        closed: AtomicBool,
+        notify: Notify,
+    }
+
+    #[async_trait]
+    impl HyTcpConn for PumpTcp {
+        async fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+            loop {
+                {
+                    let mut rem = self.remaining.lock().unwrap();
+                    if !rem.is_empty() {
+                        let n = buf.len().min(rem.len());
+                        buf[..n].copy_from_slice(&rem[..n]);
+                        rem.drain(..n);
+                        return Ok(n);
+                    }
+                }
+                if self.closed.load(Ordering::SeqCst) {
+                    return Ok(0);
+                }
+                self.notify.notified().await;
+            }
+        }
+        async fn write(&self, buf: &[u8]) -> Result<usize, Error> {
+            Ok(buf.len())
+        }
+        async fn close(&self) -> Result<(), Error> {
+            self.closed.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    struct PumpDial {
+        payload: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl FlowDial for PumpDial {
+        async fn tcp(&self, _dest: Dest) -> Result<Box<dyn HyTcpConn>, Error> {
+            Ok(Box::new(PumpTcp {
+                remaining: std::sync::Mutex::new(self.payload.clone()),
+                closed: AtomicBool::new(false),
+                notify: Notify::new(),
+            }))
+        }
+        async fn udp(&self, _dest: Dest) -> Result<Box<dyn HyUdpConn>, Error> {
+            Err(Error::Dial("pump udp".into()))
+        }
+    }
+
+    fn ipv4_tcp_payload(pkt: &[u8]) -> Option<(u32, Vec<u8>)> {
+        let ip = parse_ipv4(pkt)?;
+        if ip.proto != IP_PROTO_TCP {
+            return None;
+        }
+        let tcp = parse_tcp(pkt, &ip)?;
+        if tcp.payload_len == 0 {
+            return None;
+        }
+        Some((
+            tcp.seq,
+            pkt[tcp.payload_off..tcp.payload_off + tcp.payload_len].to_vec(),
+        ))
+    }
+
+    async fn recv_data_until_quiet(
+        pkt_rx: &mut mpsc::Receiver<Vec<u8>>,
+        quiet: Duration,
+    ) -> Vec<(u32, Vec<u8>)> {
+        let mut got = Vec::new();
+        loop {
+            match tokio::time::timeout(quiet, pkt_rx.recv()).await {
+                Ok(Some(pkt)) => {
+                    if let Some(seg) = ipv4_tcp_payload(&pkt) {
+                        got.push(seg);
+                    }
+                }
+                _ => break,
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_established_window_pure_ack_and_rto() {
+        let mss = TCP_SEG_MSS;
+        let payload = vec![0xabu8; mss * 6];
+        let dial = Arc::new(PumpDial {
+            payload: payload.clone(),
+        });
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+        let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(64);
+        let src: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+        let dst: SocketAddr = "1.2.3.4:80".parse().unwrap();
+        tx.try_send(tcp_hdr(TEST_SYN_SEQ, TCP_SYN, &[])).unwrap();
+        let session = tokio::spawn(tcp_session(
+            dial,
+            None,
+            rx,
+            pkt_tx,
+            src,
+            dst,
+            Duration::from_secs(5),
+            None,
+        ));
+        let synack = tokio::time::timeout(Duration::from_secs(1), pkt_rx.recv())
+            .await
+            .expect("SYN-ACK")
+            .expect("pkt");
+        let ip = parse_ipv4(&synack).expect("ipv4");
+        let tcp = parse_tcp(&synack, &ip).expect("tcp");
+        let data_isn = tcp.seq.wrapping_add(1);
+        let wnd = (3 * mss) as u16;
+        tx.send(tcp_hdr_win(
+            TEST_SYN_SEQ + 1,
+            data_isn,
+            TCP_ACK,
+            &[],
+            wnd,
+        ))
+        .await
+        .unwrap();
+
+        let first = recv_data_until_quiet(&mut pkt_rx, Duration::from_millis(50)).await;
+        let bytes: usize = first.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(
+            bytes,
+            3 * mss,
+            "established send must honor peer window, got {bytes} in {} segs",
+            first.len()
+        );
+        let seq0 = first[0].0;
+        assert_eq!(seq0, data_isn);
+        let seq1 = seq0.wrapping_add(mss as u32);
+
+        // Pure ACK (no payload) advances snd_una so the sender can continue.
+        tx.send(tcp_hdr_win(
+            TEST_SYN_SEQ + 1,
+            seq1,
+            TCP_ACK,
+            &[],
+            wnd,
+        ))
+        .await
+        .unwrap();
+        let more = recv_data_until_quiet(&mut pkt_rx, Duration::from_millis(50)).await;
+        assert!(
+            !more.is_empty(),
+            "pure ACK must advance snd_una and free window"
+        );
+        assert_eq!(more[0].0, seq0.wrapping_add((3 * mss) as u32));
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let rexmit = recv_data_until_quiet(&mut pkt_rx, Duration::from_millis(80)).await;
+        assert!(
+            rexmit.iter().any(|(seq, _)| *seq == seq1),
+            "RTO must resend dropped seq {seq1}, got {:?}",
+            rexmit.iter().map(|(s, p)| (*s, p.len())).collect::<Vec<_>>()
+        );
+
+        let _ = tx.send(tcp_hdr(TEST_SYN_SEQ + 1, TCP_RST, &[])).await;
+        let _ = session.await;
     }
 }

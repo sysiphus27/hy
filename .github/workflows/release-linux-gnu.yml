@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   gnu:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -25,7 +25,8 @@ jobs:
           curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
           sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
           echo "/usr/local/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version 0.21.8
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.19.7/cargo-zigbuild-v0.19.7.x86_64-unknown-linux-musl.tar.gz | tar -xz -C "$HOME/.cargo/bin"
       - name: Build gnu targets against glibc 2.34
         run: |
           cargo zigbuild --release -p hy-app --target x86_64-unknown-linux-gnu.2.34

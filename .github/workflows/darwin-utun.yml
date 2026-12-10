@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   p6-d1:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

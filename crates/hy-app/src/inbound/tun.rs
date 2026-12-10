@@ -469,7 +469,16 @@ pub async fn run(
     icmp_reply: bool,
     darwin_dns_device: Option<String>,
 ) -> Result<(), Error> {
-    let fd = match crate::inbound::tun_darwin::open_and_configure(&cfg) {
+    #[cfg(feature = "client-route")]
+    let magnet_host = if cfg.ipv6.is_none() && darwin_dns_device.is_some() {
+        Some(hy_route::darwin_dns::MAGNET_DNS_IPV4)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "client-route"))]
+    let magnet_host: Option<Ipv4Addr> = None;
+
+    let fd = match crate::inbound::tun_darwin::open_and_configure(&cfg, magnet_host) {
         Ok(fd) => fd,
         Err(e) => {
             tracing::error!(error = %e, "failed to create tun interface");
@@ -729,6 +738,8 @@ async fn run_dataplane(
         unsafe { libc::close(fd) };
         return Err(Error::Io(e));
     }
+    #[cfg(target_os = "macos")]
+    let _ = crate::inbound::tun_darwin::set_cloexec(write_fd);
     #[cfg(target_os = "linux")]
     let (mut reader, writer) = {
         (

@@ -6,7 +6,7 @@ on:
       tag:
         description: GitHub release tag to attach Darwin bins
         required: true
-        default: v0.0.2
+        default: v0.0.3
 
 permissions:
   contents: write
@@ -39,6 +39,6 @@ jobs:
             dist/hy-darwin-arm64 \
             dist/hy-darwin-amd64 \
             --clobber
-          gh release download "${{ inputs.tag }}" -p SHA256SUMS -O SHA256SUMS.old
+          gh release download "${{ inputs.tag }}" -p SHA256SUMS -O SHA256SUMS.old || true
           { grep -v 'hy-darwin-' SHA256SUMS.old || true; cat dist/SHA256SUMS-darwin; } > SHA256SUMS
           gh release upload "${{ inputs.tag }}" SHA256SUMS --clobber

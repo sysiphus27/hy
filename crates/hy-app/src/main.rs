@@ -130,9 +130,12 @@ async fn shutdown_signal() -> Result<(), Error> {
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(Error::Io)?;
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .map_err(Error::Io)?;
         tokio::select! {
             r = tokio::signal::ctrl_c() => r.map_err(Error::Io)?,
             _ = term.recv() => {}
+            _ = hup.recv() => {}
         }
         Ok(())
     }
@@ -166,7 +169,10 @@ fn resolve_route_file(
 }
 
 #[cfg(feature = "client-route")]
-fn load_route_geoip(explicit: Option<&Path>) -> Result<hy_extras::acl::GeoIpMap, Error> {
+fn load_route_geoip(
+    explicit: Option<&Path>,
+    fallback_siblings: &[Option<&Path>],
+) -> Result<hy_extras::acl::GeoIpMap, Error> {
     use hy_extras::acl::{load_geoip_file, GeoLoader};
     if let Some(p) = explicit {
         return load_geoip_file(p).map_err(|e| Error::config("route-geoip", e));
@@ -176,6 +182,16 @@ fn load_route_geoip(explicit: Option<&Path>) -> Result<hy_extras::acl::GeoIpMap,
     if default_path.is_file() {
         if let Ok(m) = load_geoip_file(&default_path) {
             return Ok(m);
+        }
+    }
+    for sib in fallback_siblings.iter().flatten() {
+        if let Some(parent) = sib.parent() {
+            let candidate = parent.join(geoloader::GEOIP_FILENAME);
+            if candidate.is_file() {
+                if let Ok(m) = load_geoip_file(&candidate) {
+                    return Ok(m);
+                }
+            }
         }
     }
     let loader = geoloader::AppGeoLoader::new(
@@ -227,6 +243,7 @@ fn merge_darwin_stub_tun_exclude(
 #[cfg(feature = "client-route")]
 fn prepare_client_route(
     app: &mut config::ClientApp,
+    cfg_path: Option<&Path>,
     no_client_route: bool,
     route: Option<&Path>,
     route_geoip: Option<&Path>,
@@ -239,9 +256,20 @@ fn prepare_client_route(
     darwin_a_only: bool,
 ) -> Result<Option<PreparedRoute>, Error> {
     let Some(path) = resolve_route_file(no_client_route, route, yaml_file) else {
+        #[cfg(target_os = "macos")]
+        if app.tun.is_some() {
+            // Darwin global utun without `--route`: still bind Hysteria's QUIC
+            // UDP socket to the physical NIC so server IP rotation cannot loop.
+            if let Ok(direct) = hy_route::DirectDialer::new(hy_route::DEFAULT_FWMARK) {
+                let marked = std::sync::Arc::new(crate::marked_udp::MarkedUdpFactory::new(direct));
+                let kind = crate::marked_udp::mark_kind_from_app(app);
+                crate::marked_udp::inject_marked_udp(&mut app.core, marked, kind);
+            }
+        }
+        let _ = cfg_path;
         return Ok(None);
     };
-    let geo = load_route_geoip(route_geoip)?;
+    let geo = load_route_geoip(route_geoip, &[Some(path.as_path()), cfg_path])?;
     let router = hy_route::compile_file(&path, Some(&geo))
         .map_err(|e| Error::config("route", e.to_string()))?;
     tracing::info!(path = %path.display(), "client-route enabled");
@@ -396,6 +424,7 @@ async fn run_client(
     #[cfg(feature = "client-route")]
     let prepared = prepare_client_route(
         &mut app,
+        path.map(|p| p.as_path()),
         no_client_route,
         route.map(|p| p.as_path()),
         route_geoip.map(|p| p.as_path()),
@@ -548,13 +577,22 @@ async fn run_client(
     }
     tokio::select! {
         r = futures_select(&mut tasks) => {
+            for t in &tasks {
+                t.abort();
+            }
+            for t in tasks {
+                let _ = t.await;
+            }
             let _ = cli.close().await;
             r.0
         }
         _ = shutdown_signal() => {
-            tracing::info!("SIGINT, closing client");
+            tracing::info!("shutdown signal, closing client");
             for t in &tasks {
                 t.abort();
+            }
+            for t in tasks {
+                let _ = t.await;
             }
             cli.close().await
         }
@@ -851,8 +889,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("geoip.dat");
         std::fs::write(&p, crate::geoloader::tiny_geoip_dat()).unwrap();
-        let m = load_route_geoip(Some(&p)).unwrap();
+        let m = load_route_geoip(Some(&p), &[]).unwrap();
         assert!(m.contains_key("cn"), "fixture country must be present");
+        let cfg_sibling = dir.join("client.yaml");
+        let m_sib = load_route_geoip(None, &[Some(cfg_sibling.as_path())]).unwrap();
+        assert!(m_sib.contains_key("cn"), "config-dir sibling geoip.dat must resolve");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -986,8 +1027,8 @@ mod tests {
             "--no-client-route must not enable routing"
         );
         for yaml in [
-            "server: 127.0.0.1:1\nauth: x\ntun:\n  name: hy0\n  route:\n    ipv4Exclude: [10.0.0.0/8]\n",
-            "server: 127.0.0.1:1\nauth: x\ntun: { name: hy0 }\n",
+            "server: 127.0.0.1:1\nauth: x\ntun:\n  name: utun0\n  route:\n    ipv4Exclude: [10.0.0.0/8]\n",
+            "server: 127.0.0.1:1\nauth: x\ntun: { name: utun0 }\n",
         ] {
             let y = parse_client_yaml(yaml).unwrap();
             let app = fill_client(&y).unwrap();
@@ -1014,7 +1055,7 @@ mod tests {
     #[cfg(feature = "client-route")]
     #[test]
     fn darwin_without_route_constructs_stub_linux_does_not() {
-        let y = parse_client_yaml("server: 127.0.0.1:1\nauth: x\ntun: { name: hy0 }\n").unwrap();
+        let y = parse_client_yaml("server: 127.0.0.1:1\nauth: x\ntun: { name: utun0 }\n").unwrap();
         let app = fill_client(&y).unwrap();
         let tun = app.tun.as_ref().expect("tun");
         let linux = hy_route::dns::darwin_a_only_mode(false, true, tun.ipv6.is_some());
@@ -1072,11 +1113,11 @@ mod tests {
         let cidrs = hy_route::dns::stub_upstream_exclude_cidrs(&specs, pin_ali_dohpub);
         assert!(cidrs.contains(&(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 32)));
         assert!(cidrs.contains(&(IpAddr::V4(Ipv4Addr::new(1, 12, 0, 1)), 32)));
-        assert!(!cidrs.contains(&(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 32)));
-        assert_eq!(hy_route::darwin_dns::MAGNET_DNS, "1.1.1.1");
+        assert!(!cidrs.contains(&(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 32)));
+        assert_eq!(hy_route::darwin_dns::MAGNET_DNS, "198.18.0.2");
 
         let y = parse_client_yaml(
-            "server: 127.0.0.1:1\nauth: x\ntun:\n  name: hy0\n  route: {}\n",
+            "server: 127.0.0.1:1\nauth: x\ntun:\n  name: utun0\n  route: {}\n",
         )
         .unwrap();
         let mut app = fill_client(&y).unwrap();
@@ -1099,7 +1140,7 @@ mod tests {
         assert!(r.ipv4_exclude.iter().any(|s| s == "223.5.5.5/32"));
         assert!(r.ipv4_exclude.iter().any(|s| s == "1.12.0.1/32"));
         assert!(
-            !r.ipv4_exclude.iter().any(|s| s == "1.1.1.1/32"),
+            !r.ipv4_exclude.iter().any(|s| s == "198.18.0.2/32"),
             "magnet must stay inside TUN: {:?}",
             r.ipv4_exclude
         );
@@ -1113,7 +1154,7 @@ mod tests {
         };
         assert!(!covers(Ipv4Addr::new(223, 5, 5, 5)), "Ali DoH must be a hole: {got:?}");
         assert!(!covers(Ipv4Addr::new(1, 12, 0, 1)), "doh.pub must be a hole: {got:?}");
-        assert!(covers(Ipv4Addr::new(1, 1, 1, 1)), "magnet 1.1.1.1 must still enter utun: {got:?}");
+        assert!(covers(Ipv4Addr::new(198, 18, 0, 2)), "magnet 198.18.0.2 must still enter utun: {got:?}");
     }
 
     #[cfg(feature = "client-route")]
@@ -1121,28 +1162,28 @@ mod tests {
     fn darwin_stub_exclude_rewritten_magnet_doh_is_ali() {
         use std::net::{IpAddr, Ipv4Addr};
         let specs = [hy_route::dns::ResolverSpec::Doh {
-            url: "https://1.1.1.1/dns-query".into(),
+            url: "https://198.18.0.2/dns-query".into(),
         }];
         let cidrs = hy_route::dns::stub_upstream_exclude_cidrs(&specs, |_, _| {
             Err(hy_route::Error::Dns("must not lookup".into()))
         });
         assert!(cidrs.contains(&(IpAddr::V4(hy_route::dns::ALI_DOH_ANYCAST), 32)));
-        assert!(!cidrs.contains(&(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 32)));
-        assert_eq!(hy_route::darwin_dns::MAGNET_DNS, "1.1.1.1");
+        assert!(!cidrs.contains(&(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 32)));
+        assert_eq!(hy_route::darwin_dns::MAGNET_DNS, "198.18.0.2");
 
         let y = parse_client_yaml(
-            "server: 127.0.0.1:1\nauth: x\ntun:\n  name: hy0\n  route: {}\n",
+            "server: 127.0.0.1:1\nauth: x\ntun:\n  name: utun0\n  route: {}\n",
         )
         .unwrap();
         let mut app = fill_client(&y).unwrap();
         merge_darwin_stub_tun_exclude(&mut app.tun, &cidrs, true);
         let r = app.tun.as_ref().unwrap().route.as_ref().unwrap();
         assert!(r.ipv4_exclude.iter().any(|s| s == "223.5.5.5/32"));
-        assert!(!r.ipv4_exclude.iter().any(|s| s == "1.1.1.1/32"));
+        assert!(!r.ipv4_exclude.iter().any(|s| s == "198.18.0.2/32"));
     }
 
     #[test]
-    fn hy_version_still_0_0_2() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.2");
+    fn hy_version_is_0_0_3() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.0.3");
     }
 }

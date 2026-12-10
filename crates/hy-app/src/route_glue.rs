@@ -102,6 +102,32 @@ impl HyUdpConn for DirectUdp {
 }
 
 #[cfg(feature = "client-route")]
+struct TargetOverrideUdp {
+    inner: Box<dyn HyUdpConn>,
+    orig_ip_port: Option<String>,
+    target: String,
+}
+
+#[cfg(feature = "client-route")]
+#[async_trait]
+impl HyUdpConn for TargetOverrideUdp {
+    async fn receive(&self) -> Result<(Vec<u8>, String), Error> {
+        self.inner.receive().await
+    }
+    async fn send(&self, data: &[u8], addr: &str) -> Result<(), Error> {
+        let dest = match self.orig_ip_port.as_deref() {
+            Some(orig) if orig == addr => self.target.as_str(),
+            None => self.target.as_str(),
+            _ => addr,
+        };
+        self.inner.send(data, dest).await
+    }
+    async fn close(&self) -> Result<(), Error> {
+        self.inner.close().await
+    }
+}
+
+#[cfg(feature = "client-route")]
 #[async_trait]
 impl FlowDial for RouteDial {
     async fn tcp(&self, mut dest: Dest) -> Result<Box<dyn HyTcpConn>, Error> {
@@ -126,9 +152,23 @@ impl FlowDial for RouteDial {
     }
 
     async fn udp(&self, mut dest: Dest) -> Result<Box<dyn HyUdpConn>, Error> {
+        let orig_ip_port = dest
+            .ip
+            .map(|ip| std::net::SocketAddr::new(ip, dest.port).to_string());
         hy_route::dns::fill_host_from_cache(&mut dest, &self.dns_cache);
         match self.router.decide(&dest) {
-            hy_route::Action::Proxy => self.client.udp().await,
+            hy_route::Action::Proxy => {
+                let inner = self.client.udp().await?;
+                if dest.host.is_some() {
+                    Ok(Box::new(TargetOverrideUdp {
+                        inner,
+                        orig_ip_port,
+                        target: dest.addr_string(),
+                    }))
+                } else {
+                    Ok(inner)
+                }
+            }
             hy_route::Action::Reject => Err(Error::Dial("rejected".into())),
             hy_route::Action::Direct => {
                 let v6 = dest.ip.map(|i| i.is_ipv6()).unwrap_or(false);
@@ -417,6 +457,63 @@ mod tests {
         assert!(
             rec.tcp_addrs.lock().unwrap().is_empty(),
             "cached suffix REJECT must not open a tunnel"
+        );
+    }
+
+    #[cfg(feature = "client-route")]
+    #[tokio::test]
+    async fn route_dial_udp_proxy_sends_cached_hostname_instead_of_poisoned_ip() {
+        struct RecUdpClient(Arc<Mutex<Vec<String>>>);
+        struct RecUdpSession(Arc<Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl HyUdpConn for RecUdpSession {
+            async fn receive(&self) -> Result<(Vec<u8>, String), Error> {
+                Err(Error::Closed(None))
+            }
+            async fn send(&self, _data: &[u8], addr: &str) -> Result<(), Error> {
+                self.0.lock().unwrap().push(addr.to_string());
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl Client for RecUdpClient {
+            async fn tcp(&self, _addr: &str) -> Result<Box<dyn HyTcpConn>, Error> {
+                Err(Error::Dial("unused".into()))
+            }
+            async fn udp(&self) -> Result<Box<dyn HyUdpConn>, Error> {
+                Ok(Box::new(RecUdpSession(self.0.clone())))
+            }
+            async fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let router = hy_route::compile("[Rule]\nFINAL,PROXY\n", None).unwrap();
+        let cache = Arc::new(hy_route::dns::DnsCache::new());
+        let poisoned: IpAddr = "31.13.73.1".parse().unwrap();
+        cache.insert("www.youtube.com", hy_route::dns::TYPE_A, &[poisoned], 60);
+
+        let dial = RouteDial {
+            router,
+            client: Arc::new(RecUdpClient(sent.clone())),
+            direct: hy_route::DirectDialer::relaxed(0x162),
+            dns_cache: cache,
+        };
+        let sa = SocketAddr::new(poisoned, 443);
+        let u = dial
+            .udp(Dest::from_socket_addr(sa, Proto::Udp))
+            .await
+            .unwrap();
+        u.send(b"quic-init", &sa.to_string()).await.unwrap();
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            &["www.youtube.com:443".to_string()]
         );
     }
 }

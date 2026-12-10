@@ -150,9 +150,10 @@ wait_iface_gone() {
 
 start_client() {
   local cfg="$1" ifc="$2"
+  shift 2
   wait_iface_gone "$ifc"
   : >"$CLIENT_LOG"
-  sudo -n env HYSTERIA_LOG_LEVEL=debug "$HY" client -c "$cfg" 2>&1 | tee "$CLIENT_LOG" &
+  sudo -n env HYSTERIA_LOG_LEVEL=debug "$HY" client -c "$cfg" "$@" 2>&1 | tee "$CLIENT_LOG" &
   CLIENT_PID=$!
   for _ in $(seq 1 60); do
     if grep -q "TUN listening" "$CLIENT_LOG"; then
@@ -163,7 +164,7 @@ start_client() {
       cat "$CLIENT_LOG"
       ifconfig "$ifc" || true
       echo "===== $cfg foreground 8s ====="
-      sudo -n env HYSTERIA_LOG_LEVEL=debug "$HY" client -c "$cfg" 2>&1 &
+      sudo -n env HYSTERIA_LOG_LEVEL=debug "$HY" client -c "$cfg" "$@" 2>&1 &
       local fp=$!
       sleep 8
       sudo -n pkill -f "$HY client" 2>/dev/null || true
@@ -188,10 +189,13 @@ stop_client() {
   wait_iface_gone "$ifc"
 }
 
-start_client client-c.yaml utun123
+start_client client-c.yaml utun123 --no-client-route
 ifconfig utun123
 ifconfig utun123 | grep -q "100.100.100.101"
-ifconfig utun123 | grep -qi "2001::ffff:ffff:ffff:fff1"
+if ifconfig utun123 | grep -qi "2001::ffff:ffff:ffff:fff1"; then
+  echo "Darwin default TUN must not assign IPv6 unless address.ipv6 is set"
+  exit 1
+fi
 AFTER="$(default_if)"
 test "$BEFORE" = "$AFTER"
 stop_client utun123
@@ -199,9 +203,9 @@ if ifconfig utun123 >/dev/null 2>&1; then
   echo "C leftover utun123"
   exit 1
 fi
-echo "OK C: utun123 up with v4+official v6, default route unchanged, gone after exit"
+echo "OK C: utun123 up with v4 only (no default v6), default route unchanged, gone after exit"
 
-start_client client-e.yaml utun124
+start_client client-e.yaml utun124 --no-client-route
 AFTER="$(default_if)"
 test "$BEFORE" = "$AFTER"
 rts="$(netstat -rn -f inet | awk '/utun124/{print $1}')"
@@ -228,6 +232,7 @@ has_net 120 6
 has_net 124 7
 has_net 126 8
 has_net 128 1
+echo "$rts" | awk '$1=="0" || $1=="0/8" || $1=="0.0.0.0/8" {found=1} END{exit !found}' && { echo "0/8 leaked onto Darwin utun"; exit 1; }
 echo "$rts" | awk '$1=="127" || $1=="127/8" || $1=="127.0/8" || $1=="127.0.0.0/8" {found=1} END{exit !found}' && { echo "127/8 exclude leaked"; exit 1; }
 echo "$rts" | awk '$1=="64/2" || $1=="64.0/2" || $1=="64.0.0.0/2" {found=1} END{exit !found}' && { echo "64/2 should have been split"; exit 1; }
 stop_client utun124

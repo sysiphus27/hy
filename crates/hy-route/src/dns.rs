@@ -1,10 +1,10 @@
 //! TUN DNS hijack: parse/cache, stub, plain UDP/TCP, and DoH over DirectDialer.
 //!
 //! DoH TCP is marked/bound via [`crate::DirectDialer`] so it cannot loop into TUN.
-//! Darwin: after pin, stub upstream IPv4 `/32`s are punched (never the magnet `1.1.1.1`).
+//! Darwin: after pin, stub upstream IPv4 `/32`s are punched (never the magnet `198.18.0.2`).
 //! This crate must not use ureq, hy-core, quinn, or h3.
 
-use crate::darwin_dns::MAGNET_DNS;
+use crate::darwin_dns::{MAGNET_DNS, MAGNET_DNS_IPV4};
 use crate::dest::{Dest, Proto};
 use crate::direct::DirectDialer;
 use crate::error::Error;
@@ -26,6 +26,8 @@ pub const TTL_MAX_SECS: u32 = 3600;
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SVCB: u16 = 64;
+pub const TYPE_HTTPS: u16 = 65;
 const CLASS_IN: u16 = 1;
 
 /// Clamp a DNS TTL into 30s–1h.
@@ -395,11 +397,26 @@ pub const ALI_DOH_HOST: &str = "dns.alidns.com";
 pub const ALI_DOH_PATH: &str = "/dns-query";
 
 fn magnet_ip() -> IpAddr {
-    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))
+    IpAddr::V4(MAGNET_DNS_IPV4)
 }
 
 fn is_magnet_ip(ip: IpAddr) -> bool {
     ip == magnet_ip() || ip.to_string() == MAGNET_DNS
+}
+
+fn is_local_qname(qname: &str) -> bool {
+    let q = normalize_qname(qname);
+    q == "localhost"
+        || q.ends_with(".localhost")
+        || q.ends_with(".local")
+        || q.ends_with(".internal")
+}
+
+fn is_poisoned_nonroutable_a(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
+        IpAddr::V6(_) => false,
+    }
 }
 
 /// Hardcoded Ali anycast DoH: dest `223.5.5.5:443`, SNI/Host `dns.alidns.com`.
@@ -446,7 +463,7 @@ impl DnsStub {
     /// Answer a UDP (or already de-framed TCP) DNS query payload.
     pub async fn answer(&self, query: &[u8]) -> Result<Vec<u8>, Error> {
         let q = parse_question(query)?;
-        if self.aaaa_nodata && q.qtype == TYPE_AAAA {
+        if self.aaaa_nodata && matches!(q.qtype, TYPE_AAAA | TYPE_SVCB | TYPE_HTTPS) {
             return Ok(encode_response(&q, &[]));
         }
         if q.qtype == TYPE_A || q.qtype == TYPE_AAAA {
@@ -461,16 +478,27 @@ impl DnsStub {
             match u.exchange(query).await {
                 Ok(raw) => {
                     if let Ok(recs) = parse_answers(&raw) {
+                        let a_recs: Vec<&DnsRecord> =
+                            recs.iter().filter(|r| r.typ == TYPE_A).collect();
+                        if q.qtype == TYPE_A
+                            && !a_recs.is_empty()
+                            && !is_local_qname(&q.qname)
+                            && a_recs.iter().all(|r| is_poisoned_nonroutable_a(r.ip))
+                        {
+                            last = Error::dns("upstream returned poisoned loopback/unspecified A");
+                            continue;
+                        }
                         if self.aaaa_nodata {
+                            let had_aaaa = recs.iter().any(|r| r.typ == TYPE_AAAA);
                             let recs: Vec<DnsRecord> =
                                 recs.into_iter().filter(|r| r.typ != TYPE_AAAA).collect();
                             self.cache.insert_from_message(&q.qname, &recs);
-                            if q.qtype == TYPE_AAAA {
-                                return Ok(encode_response(&q, &[]));
+                            if q.qtype == TYPE_A && had_aaaa {
+                                let pairs: Vec<(IpAddr, u32)> =
+                                    recs.iter().map(|r| (r.ip, r.ttl)).collect();
+                                return Ok(encode_response(&q, &pairs));
                             }
-                            let pairs: Vec<(IpAddr, u32)> =
-                                recs.iter().map(|r| (r.ip, r.ttl)).collect();
-                            return Ok(encode_response(&q, &pairs));
+                            return Ok(raw);
                         }
                         self.cache.insert_from_message(&q.qname, &recs);
                     }
@@ -1594,9 +1622,9 @@ mod tests {
         assert!(excl.contains(&(IpAddr::V4(Ipv4Addr::new(1, 12, 0, 1)), 32)));
         assert!(
             !excl.contains(&(magnet_ip(), 32)),
-            "magnet 1.1.1.1/32 must not be punched: {excl:?}"
+            "magnet 198.18.0.2/32 must not be punched: {excl:?}"
         );
-        assert_eq!(MAGNET_DNS, "1.1.1.1");
+        assert_eq!(MAGNET_DNS, "198.18.0.2");
         assert_eq!(magnet_ip().to_string(), MAGNET_DNS);
     }
 
@@ -1622,13 +1650,13 @@ mod tests {
         assert!(excl.contains(&(IpAddr::V4(ALI_DOH_ANYCAST), 32)));
         assert!(excl.contains(&(IpAddr::V4(Ipv4Addr::new(1, 12, 0, 1)), 32)));
         assert!(!excl.iter().any(|(ip, p)| is_magnet_ip(*ip) && *p == 32));
-        assert_eq!(MAGNET_DNS, "1.1.1.1");
+        assert_eq!(MAGNET_DNS, "198.18.0.2");
     }
 
     #[test]
     fn magnet_doh_dest_replaced_with_ali_anycast_not_excluded() {
         let specs = [ResolverSpec::Doh {
-            url: "https://1.1.1.1/dns-query".into(),
+            url: format!("https://{MAGNET_DNS}/dns-query"),
         }];
         let planned = prepare_stub_resolvers(&specs, |_, _| Err(Error::dns("must not lookup")));
         assert_eq!(planned.len(), 1);
@@ -1646,7 +1674,7 @@ mod tests {
         let excl = exclude_v4_from_prepared(&planned);
         assert!(excl.contains(&(IpAddr::V4(ALI_DOH_ANYCAST), 32)));
         assert!(!excl.contains(&(magnet_ip(), 32)));
-        assert_eq!(MAGNET_DNS, "1.1.1.1");
+        assert_eq!(MAGNET_DNS, "198.18.0.2");
     }
 
     #[test]
@@ -1669,11 +1697,48 @@ mod tests {
     #[test]
     fn darwin_default_doh_is_ali_not_magnet() {
         assert_eq!(DARWIN_A_ONLY_DOH, "https://dns.alidns.com/dns-query");
-        assert!(!DARWIN_A_ONLY_DOH.contains("1.1.1.1"));
+        assert!(!DARWIN_A_ONLY_DOH.contains(MAGNET_DNS));
         let t = ali_anycast_doh_target();
         assert_eq!(t.dest.ip, Some(IpAddr::V4(ALI_DOH_ANYCAST)));
         assert_ne!(t.dest.ip, Some(magnet_ip()));
-        assert_eq!(MAGNET_DNS, "1.1.1.1");
+        assert_eq!(MAGNET_DNS, "198.18.0.2");
+    }
+
+    #[tokio::test]
+    async fn https_svcb_nodata_and_poisoned_loopback_falls_through() {
+        struct PoisonThenReal(AtomicUsize);
+
+        #[async_trait]
+        impl DnsUpstream for PoisonThenReal {
+            async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>, Error> {
+                let q = parse_question(query)?;
+                let idx = self.0.fetch_add(1, Ordering::SeqCst);
+                let ip = if idx == 0 {
+                    Ipv4Addr::new(127, 0, 0, 1)
+                } else {
+                    Ipv4Addr::new(142, 251, 32, 46)
+                };
+                Ok(encode_response(&q, &[(IpAddr::V4(ip), 60)]))
+            }
+        }
+
+        let cache = Arc::new(DnsCache::new());
+        let up = Arc::new(PoisonThenReal(AtomicUsize::new(0)));
+        let stub =
+            DnsStub::new(cache.clone(), vec![up.clone(), up.clone()]).with_aaaa_nodata(true);
+
+        for qtype in [TYPE_HTTPS, TYPE_SVCB] {
+            let q = encode_query(0x7777, "www.youtube.com", qtype);
+            let resp = stub.answer(&q).await.unwrap();
+            assert_eq!(rcode(&resp), 0);
+            assert_eq!(ancount(&resp), 0);
+        }
+
+        let qa = encode_query(0x8888, "x.com", TYPE_A);
+        let resp = stub.answer(&qa).await.unwrap();
+        let recs = parse_answers(&resp).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].ip, IpAddr::V4(Ipv4Addr::new(142, 251, 32, 46)));
     }
 
     #[tokio::test]

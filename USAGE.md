@@ -541,12 +541,11 @@ tun:
   timeout: 60s
   address:
     ipv4: 100.100.100.101/30
-    ipv6: "2001::ffff:ffff:ffff:fff1/126"
   route:
     ipv4Exclude: ["<服务器公网IP>/32"]   # 避免流量绕回自己；不会自动填写
 ```
 
-不写 `route:` 就只建网卡、不加路由。写了 `route:` 但没写 `ipv4` 时，会加上一批拆开的默认路由（和官方 macOS 客户端一样），不是直接改 default gateway 那一条。只有显式写 `route.ipv4: [0.0.0.0/0]` 才会装真正的默认路由，这时务必把服务器 IP 写进 `ipv4Exclude`，否则会环路。
+单栈节点不要写 `address.ipv6`（写了才会配 IPv6 地址和路由）。不写 `route:` 就只建网卡、不加路由；写了 `route:`（不管写不写 `ipv4: [0.0.0.0/0]`），macOS 上都会拆成 `1.0.0.0/8..128.0.0.0/1` 装进 `utun`，不动物理网卡上的 `default` 路由。记得把服务器公网 IP 写进 `ipv4Exclude`，否则会环路。
 
 ### 场景 11 — Realm（NAT 穿透 / hole punching）
 

@@ -1,0 +1,118 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v0.*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf,i686-unknown-linux-gnu,x86_64-unknown-linux-musl
+      - name: Install zig, cargo-zigbuild, musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          sudo tar -C /usr/local -xJf /tmp/zig.tar.xz
+          echo "/usr/local/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --version 0.21.8
+      - name: Build Linux gnu (glibc 2.34) and musl targets
+        run: |
+          cargo zigbuild --release -p hy-app --target x86_64-unknown-linux-gnu.2.34
+          cargo zigbuild --release -p hy-app --target aarch64-unknown-linux-gnu.2.34
+          cargo zigbuild --release -p hy-app --target armv7-unknown-linux-gnueabihf.2.34
+          cargo zigbuild --release -p hy-app --target i686-unknown-linux-gnu.2.34
+          cargo build --release -p hy-app --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/hy dist/hy-linux-amd64
+          cp target/aarch64-unknown-linux-gnu/release/hy dist/hy-linux-arm64
+          cp target/armv7-unknown-linux-gnueabihf/release/hy dist/hy-linux-armv7
+          cp target/i686-unknown-linux-gnu/release/hy dist/hy-linux-386
+          cp target/x86_64-unknown-linux-musl/release/hy dist/hy-linux-amd64-musl
+          chmod +x dist/hy-linux-*
+          dist/hy-linux-amd64 version
+          dist/hy-linux-amd64-musl version
+          sh .github/scripts/check-glibc-max.sh dist/hy-linux-amd64 2.34
+          sh .github/scripts/check-glibc-max.sh dist/hy-linux-arm64 2.34
+          sh .github/scripts/check-glibc-max.sh dist/hy-linux-armv7 2.34
+          sh .github/scripts/check-glibc-max.sh dist/hy-linux-386 2.34
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/hy-linux-*
+
+  darwin:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build Apple Silicon and Intel
+        run: |
+          cargo build --release -p hy-app --target aarch64-apple-darwin
+          cargo build --release -p hy-app --target x86_64-apple-darwin
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/hy dist/hy-darwin-arm64
+          cp target/x86_64-apple-darwin/release/hy dist/hy-darwin-amd64
+          chmod +x dist/hy-darwin-arm64 dist/hy-darwin-amd64
+          file dist/hy-darwin-arm64 dist/hy-darwin-amd64
+          dist/hy-darwin-arm64 version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-darwin
+          path: dist/hy-darwin-*
+
+  publish:
+    needs: [linux, darwin]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          chmod +x hy-*
+          sha256sum \
+            hy-darwin-amd64 \
+            hy-darwin-arm64 \
+            hy-linux-386 \
+            hy-linux-amd64 \
+            hy-linux-amd64-musl \
+            hy-linux-arm64 \
+            hy-linux-armv7 \
+            > SHA256SUMS
+          cat SHA256SUMS
+          VER="${TAG#v}"
+          cat > /tmp/notes.md <<EOF
+          Darwin TUN routing & DNS fixes (${TAG}).
+
+          - \`hy version\` = ${VER}
+          - Linux gnu binaries target glibc ≤ 2.34
+          - Darwin \`tun.route\`: \`0.0.0.0/0\` / \`::/0\` 展开为子网段并剔除 \`0.0.0.0/8\`、\`::/8\`，修复 \`IP_BOUND_IF\` 直连国内目标报 \`ENETUNREACH\`
+          - Darwin DNS 磁铁改为 \`198.18.0.2\` 并补 \`198.18.0.2/32 -> utun\` 主机路由，避免浏览器自动升级 \`1.1.1.1\` 为 Cloudflare DoH 绕过分流
+          - Darwin DNS 恢复：启动前记录原 DNS，收到 \`SIGINT\` / \`SIGTERM\` / \`SIGHUP\` 退出时按原值或 DHCP 恢复
+          - \`DnsStub\`：无 TUN IPv6 时对 \`HTTPS(65)\` / \`SVCB(64)\` 回 \`NODATA\`；非 A/AAAA 原样透传；\`A\` 记录遇回环/零地址污染时回退下一上游
+          - \`RouteDial::udp\`：走代理时优先传递缓存的 \`host:port\`
+
+          Install script: https://github.com/wusir27/hy-tool/blob/main/server/install.md
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" hy-* SHA256SUMS --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file /tmp/notes.md
+          else
+            gh release create "$TAG" hy-* SHA256SUMS --title "$TAG" --notes-file /tmp/notes.md
+          fi

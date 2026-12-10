@@ -359,8 +359,8 @@ mod tests {
         let cargo = include_str!("../../../Cargo.toml");
 
         assert!(
-            cargo.contains("version = \"0.0.2\""),
-            "P9.X must not bump version"
+            cargo.contains("version = \"0.0.3\""),
+            "workspace version mismatch"
         );
 
         for src in [impl_src, auth_src, uni_src] {

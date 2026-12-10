@@ -95,8 +95,9 @@ fn use_socket(domain: libc::c_int, typ: libc::c_int, proto: libc::c_int, f: impl
     r
 }
 
-/// Open `utunN`, set MTU/addrs, optional routes. On any configure/route error the fd is closed.
-pub fn open_and_configure(cfg: &TunConfig) -> io::Result<RawFd> {
+/// Open `utunN`, set MTU/addrs, optional routes (+ `/32` magnet route when requested).
+/// On any configure/route error the fd is closed.
+pub fn open_and_configure(cfg: &TunConfig, magnet_host: Option<Ipv4Addr>) -> io::Result<RawFd> {
     let unit = parse_utun_unit(&cfg.name).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "bad tun name")
     })?;
@@ -104,6 +105,7 @@ pub fn open_and_configure(cfg: &TunConfig) -> io::Result<RawFd> {
     if fd < 0 {
         return Err(last_err());
     }
+    let _ = set_cloexec(fd);
     if let Err(e) = create_utun(fd, unit, cfg) {
         unsafe { libc::close(fd) };
         return Err(e);
@@ -112,11 +114,22 @@ pub fn open_and_configure(cfg: &TunConfig) -> io::Result<RawFd> {
         unsafe { libc::close(fd) };
         return Err(e);
     }
-    if let Err(e) = maybe_routes(cfg) {
+    if let Err(e) = maybe_routes(cfg, magnet_host) {
         unsafe { libc::close(fd) };
         return Err(e);
     }
     Ok(fd)
+}
+
+pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(last_err());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(last_err());
+    }
+    Ok(())
 }
 
 fn set_nonblock(fd: RawFd) -> io::Result<()> {
@@ -232,36 +245,50 @@ fn add_v6(name: &str, addr: Ipv6Addr, bits: u8) -> io::Result<()> {
     })
 }
 
-fn maybe_routes(cfg: &TunConfig) -> io::Result<()> {
-    let Some(ref route) = cfg.route else {
-        return Ok(());
-    };
-    if route.strict {
-        tracing::info!("tun route.strict requested (best-effort)");
-    }
-    let v4 = darwin_ipv4_install_list(&route.ipv4, &route.ipv4_exclude)
+fn maybe_routes(cfg: &TunConfig, magnet_host: Option<Ipv4Addr>) -> io::Result<()> {
+    let (gw4, _) =
+        parse_v4_prefix(&cfg.ipv4).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut changed = false;
+    if let Some(ref route) = cfg.route {
+        if route.strict {
+            tracing::info!("tun route.strict requested (best-effort)");
+        }
+        let v4 = darwin_ipv4_install_list(&route.ipv4, &route.ipv4_exclude)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let v6 = darwin_ipv6_routes_to_install(
+            cfg.ipv6.is_some(),
+            &route.ipv6,
+            &route.ipv6_exclude,
+        )
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let v6 = darwin_ipv6_routes_to_install(
-        cfg.ipv6.is_some(),
-        &route.ipv6,
-        &route.ipv6_exclude,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let (gw4, _) = parse_v4_prefix(&cfg.ipv4).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let gw6 = cfg
-        .ipv6
-        .as_ref()
-        .and_then(|s| parse_v6_prefix(s).ok())
-        .map(|(a, _)| a);
-    for (addr, bits) in v4 {
-        add_route_v4(addr, bits, gw4)?;
-    }
-    if let Some(g6) = gw6 {
-        for (addr, bits) in v6 {
-            add_route_v6(addr, bits, g6)?;
+        let gw6 = cfg
+            .ipv6
+            .as_ref()
+            .and_then(|s| parse_v6_prefix(s).ok())
+            .map(|(a, _)| a);
+        for (addr, bits) in v4 {
+            add_route_v4(addr, bits, gw4)?;
+            changed = true;
+        }
+        if let Some(g6) = gw6 {
+            for (addr, bits) in v6 {
+                add_route_v6(addr, bits, g6)?;
+                changed = true;
+            }
         }
     }
-    let _ = Command::new("dscacheutil").arg("-flushcache").status();
+    if let Some(magnet) = magnet_host {
+        // Explicit /32 host route guarantees MAGNET_DNS (198.18.0.2) enters utun:53
+        // even when sr_cnip `bypass-tun` excludes 198.18.0.0/15 or `tun.route` is off.
+        match add_route_v4(magnet, 32, gw4) {
+            Ok(()) => changed = true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if changed {
+        let _ = Command::new("dscacheutil").arg("-flushcache").status();
+    }
     Ok(())
 }
 
@@ -319,7 +346,8 @@ fn write_rtm(dst: libc::sockaddr_in, gw: libc::sockaddr_in, mask: libc::sockaddr
     use_socket(libc::AF_ROUTE, libc::SOCK_RAW, 0, |s| {
         let n = unsafe { libc::write(s, buf.as_ptr() as *const _, buf.len()) };
         if n < 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, format!("RTM_ADD: {}", last_err())));
+            let err = last_err();
+            return Err(io::Error::new(err.kind(), format!("RTM_ADD: {err}")));
         }
         Ok(())
     })
@@ -350,7 +378,8 @@ fn write_rtm6(dst: libc::sockaddr_in6, gw: libc::sockaddr_in6, mask: libc::socka
     use_socket(libc::AF_ROUTE, libc::SOCK_RAW, 0, |s| {
         let n = unsafe { libc::write(s, buf.as_ptr() as *const _, buf.len()) };
         if n < 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, format!("RTM_ADD: {}", last_err())));
+            let err = last_err();
+            return Err(io::Error::new(err.kind(), format!("RTM_ADD: {err}")));
         }
         Ok(())
     })

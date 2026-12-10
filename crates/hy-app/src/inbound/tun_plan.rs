@@ -222,6 +222,11 @@ pub fn parse_v6_prefix(s: &str) -> Result<(Ipv6Addr, u8), String> {
 }
 
 /// Official `BuildAutoRouteRanges` for Darwin (`autoRouteUseSubRanges`).
+///
+/// Always expands `0.0.0.0/0` to [`darwin_default_ipv4`] and unconditionally
+/// subtracts `0.0.0.0/8`: installing `0.0.0.0/8` onto `utun` hijacks XNU's
+/// `node_lookup_default(AF_INET)` (`rn_lookup(&sin_def, NULL, rnh)`) and causes
+/// `DirectDialer` (`IP_BOUND_IF`) to fail with `ENETUNREACH` for every DIRECT IP.
 pub fn darwin_ipv4_install_list(
     user: &[String],
     exclude: &[String],
@@ -229,12 +234,22 @@ pub fn darwin_ipv4_install_list(
     let bases = if user.is_empty() {
         darwin_default_ipv4()
     } else {
-        user.iter().map(|s| parse_v4_prefix(s)).collect::<Result<Vec<_>, _>>()?
+        let mut expanded = Vec::new();
+        for s in user {
+            let (addr, bits) = parse_v4_prefix(s)?;
+            if bits == 0 {
+                expanded.extend(darwin_default_ipv4());
+            } else {
+                expanded.push((addr, bits));
+            }
+        }
+        expanded
     };
-    let ex = exclude
+    let mut ex = exclude
         .iter()
         .map(|s| parse_v4_prefix(s))
         .collect::<Result<Vec<_>, _>>()?;
+    ex.push((Ipv4Addr::UNSPECIFIED, 8));
     Ok(subtract_ipv4(&bases, &ex))
 }
 
@@ -245,12 +260,22 @@ pub fn darwin_ipv6_install_list(
     let bases = if user.is_empty() {
         darwin_default_ipv6()
     } else {
-        user.iter().map(|s| parse_v6_prefix(s)).collect::<Result<Vec<_>, _>>()?
+        let mut expanded = Vec::new();
+        for s in user {
+            let (addr, bits) = parse_v6_prefix(s)?;
+            if bits == 0 {
+                expanded.extend(darwin_default_ipv6());
+            } else {
+                expanded.push((addr, bits));
+            }
+        }
+        expanded
     };
-    let ex = exclude
+    let mut ex = exclude
         .iter()
         .map(|s| parse_v6_prefix(s))
         .collect::<Result<Vec<_>, _>>()?;
+    ex.push((Ipv6Addr::UNSPECIFIED, 8));
     Ok(subtract_ipv6(&bases, &ex))
 }
 
@@ -354,5 +379,42 @@ mod linux_exclude_tests {
                 "10.0.0.0/8 leaked into {s}"
             );
         }
+    }
+
+    #[test]
+    fn darwin_explicit_zero_slash_zero_never_installs_zero_slash_eight() {
+        let got = darwin_ipv4_install_list(
+            &["0.0.0.0/0".into()],
+            &["107.172.30.44/32".into(), "10.0.0.0/8".into()],
+        )
+        .unwrap();
+        let covers = |host: Ipv4Addr| {
+            got.iter().any(|(a, bits)| {
+                let mask = if *bits == 0 { 0 } else { !0u32 << (32 - bits) };
+                (u32::from(*a) & mask) == (u32::from(host) & mask)
+            })
+        };
+        assert!(
+            !covers(Ipv4Addr::new(0, 0, 0, 1)),
+            "0.0.0.0/8 must never be installed on Darwin utun: {got:?}"
+        );
+        assert!(!covers(Ipv4Addr::new(107, 172, 30, 44)));
+        assert!(!covers(Ipv4Addr::new(10, 1, 2, 3)));
+        assert!(covers(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(covers(Ipv4Addr::new(122, 228, 96, 14)));
+        assert!(covers(Ipv4Addr::new(180, 101, 51, 73)));
+
+        // Even explicit `0.0.0.0/8` in user list is stripped on Darwin.
+        let got_explicit = darwin_ipv4_install_list(&["0.0.0.0/8".into()], &[]).unwrap();
+        assert!(got_explicit.is_empty(), "{got_explicit:?}");
+
+        let got_v6 = darwin_ipv6_install_list(&["::/0".into()], &[]).unwrap();
+        assert!(
+            !got_v6.iter().any(|(a, bits)| {
+                let mask = if *bits == 0 { 0 } else { !0u128 << (128 - bits) };
+                (u128::from(*a) & mask) == 0
+            }),
+            "::/8 must never be installed on Darwin utun: {got_v6:?}"
+        );
     }
 }

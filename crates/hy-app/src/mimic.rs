@@ -312,8 +312,8 @@ mod tests {
             "server: 127.0.0.1:1\nauth: x\nmimic: { enabled: true, path: /bin/true, interface: lo }\n",
         )
         .unwrap();
-        match fill_client(&y) {
-            Err(Error::Config { field, reason }) => {
+        match fill_client(&y).err() {
+            Some(Error::Config { field, reason }) => {
                 assert_eq!(field, "mimic");
                 assert!(reason.to_lowercase().contains("linux"), "{reason}");
             }

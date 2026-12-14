@@ -112,7 +112,7 @@ jobs:
           - \`DnsStub\`：无 TUN IPv6 时对 \`HTTPS(65)\` / \`SVCB(64)\` 回 \`NODATA\`；非 A/AAAA 原样透传；\`A\` 记录遇回环/零地址污染时回退下一上游
           - \`RouteDial::udp\`：走代理时优先传递缓存的 \`host:port\`
 
-          Install script: https://github.com/wusir27/hy-tool/blob/main/server/install.md
+          Install script: https://github.com/sysiphus27/hy-tool/blob/main/server/install.md
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" hy-* SHA256SUMS --clobber

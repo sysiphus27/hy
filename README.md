@@ -22,7 +22,7 @@ hy server -c server.yaml
 hy version
 ```
 
-当前产品版本：[0.0.3](https://github.com/wusir27/hy/releases/tag/v0.0.3)。
+当前产品版本：[0.0.3](https://github.com/sysiphus27/hy/releases/tag/v0.0.3)。
 
 ---
 
